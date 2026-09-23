@@ -179,6 +179,13 @@ def _engine_version_tuple(variant: Optional[str]) -> tuple[int, ...]:
     return tuple(int(num) for num in re.findall(r"\d+", variant))
 
 
+def _variant_group(variant: Optional[str]) -> str:
+    """Group engine releases together, but keep distinct source assets apart."""
+    if variant and variant.lower().startswith("source"):
+        return variant.lower().replace("_", "")
+    return _engine_family(variant).lower()
+
+
 def filter_latest_only(remote_files: list["RemoteFile"]) -> list["RemoteFile"]:
     """Per (base_name, engine_family), keep only the file with the newest
     (engine_version, pack_version). Icons are always kept."""
@@ -187,7 +194,7 @@ def filter_latest_only(remote_files: list["RemoteFile"]) -> list["RemoteFile"]:
         if remote.is_icon:
             groups.setdefault((remote.base_name, "ICON"), []).append(remote)
             continue
-        groups.setdefault((remote.base_name, _engine_family(remote.variant)), []).append(remote)
+        groups.setdefault((remote.base_name, _variant_group(remote.variant)), []).append(remote)
 
     kept: list[RemoteFile] = []
     for files in groups.values():
@@ -427,6 +434,8 @@ _ICON_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 
 
 def parse_local_filename(path: Path) -> Optional[LocalFile]:
+    if path.name.lower().endswith((".part", ".part.json")):
+        return None
     stem = path.stem
 
     icon_match = _LOCAL_ICON_RE.match(stem)
@@ -486,7 +495,7 @@ def decide_action(remote: RemoteFile, pack_dir: Path, force: bool) -> tuple[str,
             continue
         # e.g. remote Unity_2022_3_v1_1_0 is an upgrade of local Unity_2021_3_v1_0_4
         if remote.variant and local.variant:
-            if _engine_family(local.variant) != _engine_family(remote.variant):
+            if _variant_group(local.variant) != _variant_group(remote.variant):
                 continue
         local_key = (_engine_version_tuple(local.variant), version_tuple(local.version))
         same_slot.append((local, local_key))
@@ -540,7 +549,7 @@ def _collect_prune_candidates(plan: list) -> tuple[list[Path], set[Path]]:
             local = parse_local_filename(child)
             if not local or local.variant == "ICON":
                 continue
-            family = _engine_family(local.variant)
+            family = _variant_group(local.variant)
             slot_key = (local.base_name.lower(), family, child.suffix.lower())
             composite = (_engine_version_tuple(local.variant), version_tuple(local.version))
             groups.setdefault(slot_key, []).append((child, composite))
