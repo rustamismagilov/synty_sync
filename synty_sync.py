@@ -404,6 +404,8 @@ def parse_pack_page(session: requests.Session, pack_url: str, pack_title: str) -
             download_url=download_url,
             is_icon=is_icon,
         ))
+    if not files:
+        raise ValueError("No downloadable files found; the pack page may require login or its layout changed.")
     return files
 
 
@@ -598,7 +600,7 @@ def download_file(session: requests.Session, remote: RemoteFile, pack_dir: Path,
         return ("ok", out_path, hasher.hexdigest())
 
 
-def main():
+def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
@@ -620,10 +622,13 @@ def main():
                         help="After a new-version download, delete older same-slot files on disk. Use --dry-run to preview.")
     parser.add_argument("--workers", type=int, default=4, help="Concurrent downloads (default 4)")
     args = parser.parse_args()
+    if args.workers < 1:
+        parser.error("--workers must be at least 1")
 
     root = Path(args.path)
     try:
-        root.mkdir(parents=True, exist_ok=True)
+        if not args.dry_run:
+            root.mkdir(parents=True, exist_ok=True)
     except FileNotFoundError:
         sys.exit(f"{TAG_ERR} Path not found: {root}")
     except OSError as exc:
@@ -651,6 +656,7 @@ def main():
 
     plan = []  # list of (remote, pack_dir, action, existing_paths)
     total_bytes = 0
+    scan_failures = 0
 
     def _parse_one(pack):
         try:
@@ -667,6 +673,7 @@ def main():
             pack, remote_files, err = future.result()
             status.set_description_str(f"Just parsed: {pack['title']}")
             if err:
+                scan_failures += 1
                 tqdm.write(f"  {TAG_ERR} Failed to parse {pack['title']}: {err}")
                 continue
             if args.latest_only:
@@ -812,13 +819,19 @@ def main():
     _print_summary()
 
     if args.dry_run:
-        return
+        if scan_failures:
+            print(f"{TAG_ERR} Preview incomplete: {scan_failures} pack scan(s) failed.")
+        return 1 if scan_failures else 0
 
     manifest_path = root / "manifest.json"
     manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
+    failed_items: list = []
+    downloaded_paths: set[Path] = set()
 
     if not to_download:
-        if plan:
+        if scan_failures:
+            print(f"{TAG_INFO} No downloads planned from the successfully scanned packs.")
+        elif plan:
             print(f"{TAG_OK} Nothing to download. Every file in your local library is already up to date.")
         else:
             print(f"{TAG_OK} Nothing to download. No files matched the current filters.")
@@ -831,7 +844,7 @@ def main():
             answer = "n"
         if answer not in ("", "y", "yes"):
             print(f"{TAG_INFO} Aborted.")
-            return
+            return 1 if scan_failures else 0
 
         progress_slots: Queue[int] = Queue()
         for position in range(1, args.workers + 1):
@@ -850,7 +863,6 @@ def main():
                 progress_slots.put(position)
 
         remaining = list(to_download)
-        failed_items: list = []
         attempt = 0
         while remaining:
             attempt += 1
@@ -879,6 +891,7 @@ def main():
                         pass
                     files_bar.bar_format = _BAR_FMT.replace("@TOTAL@", _format_bytes(downloaded_bytes))
                     key = str(path.relative_to(root))
+                    downloaded_paths.add(path)
                     manifest[key] = {
                         "pack": remote.pack_title,
                         "base": remote.base_name,
@@ -904,10 +917,13 @@ def main():
 
         if failed_items:
             print(f"{TAG_ERR} {len(failed_items)} download(s) still failed after retries.")
-        print(f"{TAG_OK} Done.")
 
-    if args.prune_old:
+    prune_failures = 0
+    if args.prune_old and (scan_failures or failed_items):
+        print(f"{TAG_INFO} Pruning skipped because the sync is incomplete. Existing files were kept.")
+    elif args.prune_old:
         prune_paths_final, _ = _collect_prune_candidates(plan)
+        prune_paths_final = [path for path in prune_paths_final if path not in downloaded_paths]
         if not prune_paths_final:
             print(f"{TAG_OK} No old versions to prune.")
         else:
@@ -929,14 +945,25 @@ def main():
                     failures += 1
             manifest_path.write_text(json.dumps(manifest, indent=2))
             if failures:
+                prune_failures = failures
                 print(f"{TAG_ERR} {failures} prune(s) failed.")
             else:
                 print(f"{TAG_OK} Pruned {len(prune_paths_final)} files.")
 
+    if scan_failures or failed_items or prune_failures:
+        print(f"{TAG_ERR} Sync incomplete: {scan_failures} pack scan(s), "
+              f"{len(failed_items)} download(s), {prune_failures} prune(s) failed.")
+        return 1
+    print(f"{TAG_OK} Done.")
+    return 0
+
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
+    except (requests.RequestException, OSError, ValueError) as exc:
+        print(f"{TAG_ERR} Sync failed: {exc}")
+        sys.exit(1)
     except KeyboardInterrupt:
         print(f"\n{TAG_INFO} Interrupted by user")
         sys.exit(130)

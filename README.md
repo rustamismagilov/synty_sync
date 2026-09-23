@@ -144,6 +144,8 @@ With `--prune-old`, the script also cleans up older versions sitting in your pac
 
 Want to keep an old version forever? Rename it to include `_ARCHIVED`, `_BACKUP`, or `_KEEP` anywhere in the name (any case) — those files are skipped on every future prune.
 
+If any pack scan or download fails, pruning is skipped for the entire run so existing copies are preserved. Incomplete `.part` downloads never count as installed files. Distinct source variants such as `Source_Files` and `Source_Sprites` are tracked separately, including with `--latest-only` and `--prune-old`.
+
 `--latest-only` collapses multiple engine-version slots into one group keyed by **engine family** (Unity / Unreal / Godot / Source). The newest `(engine_version, pack_version)` wins. So an asset with Unreal 4.25, 5.0, and 5.4 builds will plan only the 5.4 build under `--latest-only`.
 
 `--no-icons` excludes ICON files. `--formats` excludes engine variants you don't want, but never affects icons, so use both flags together if needed.
@@ -196,6 +198,8 @@ After download finishes:
 
 - If all files are OK, you will see: `[✓] Done.`
 - If some files failed, you will see an interactive prompt `[•] N download(s) failed. Retry? [Y/n]:`. Press `Y` or `Enter` to re-run only the failed items, press anything else to cancel. It will loop until everything is downloaded or you interrupt (with `Ctrl+C`).
+
+Incomplete runs report the failed scan, download, and prune counts and exit with code 1. Successful runs exit with code 0; interruption with `Ctrl+C` exits with code 130. A dry run also exits with code 1 if any pack scan fails.
 
 A `manifest.json` is written into `--path` recording every successful download (sha256, size, version, action).
 
