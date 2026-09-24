@@ -10,6 +10,7 @@ import textwrap
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, asdict
+from email.utils import parsedate_to_datetime
 from http.cookiejar import MozillaCookieJar
 from pathlib import Path
 from queue import Queue
@@ -31,6 +32,8 @@ DEFAULT_HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 WINDOWS_ILLEGAL = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_RETRY_STATUSES = {429, 500, 502, 503, 504}
+_REQUEST_ATTEMPTS = 4
 
 _USE_COLOR = sys.stdout.isatty()
 
@@ -227,6 +230,44 @@ def make_session(cookies_path: Path) -> requests.Session:
     return session
 
 
+def _retryable(exc: requests.RequestException) -> bool:
+    if isinstance(exc, requests.HTTPError):
+        return exc.response is not None and exc.response.status_code in _RETRY_STATUSES
+    return isinstance(exc, (requests.ConnectionError, requests.Timeout,
+                            requests.exceptions.ChunkedEncodingError,
+                            requests.exceptions.ContentDecodingError))
+
+
+def _retry_delay(exc: requests.RequestException, attempt: int) -> float:
+    delay = min(2 ** attempt, 60)
+    if exc.response is not None:
+        value = exc.response.headers.get("Retry-After", "")
+        try:
+            delay = float(value)
+        except ValueError:
+            try:
+                delay = parsedate_to_datetime(value).timestamp() - time.time()
+            except (TypeError, ValueError, OverflowError):
+                pass
+    return max(0, min(delay, 60))
+
+
+def _get_with_retries(session: requests.Session, url: str, **kwargs) -> requests.Response:
+    for attempt in range(_REQUEST_ATTEMPTS):
+        response = None
+        try:
+            response = session.get(url, **kwargs)
+            response.raise_for_status()
+            return response
+        except requests.RequestException as exc:
+            if response is not None:
+                response.close()
+            if not _retryable(exc) or attempt == _REQUEST_ATTEMPTS - 1:
+                raise
+            time.sleep(_retry_delay(exc, attempt))
+    raise AssertionError("unreachable")
+
+
 _CUSTOMER_ID_PATTERNS = (
     re.compile(r"/apps/downloads/orders/(\d+)"),
     re.compile(r"gid://shopify/Customer/(\d+)"),
@@ -239,9 +280,10 @@ _CUSTOMER_ID_PATTERNS = (
 def _probe_for_customer_id(session: requests.Session, url: str) -> tuple[Optional[str], int, str]:
     """Returns (customer_id, status_code, debug). status_code is 0 on network error."""
     try:
-        response = session.get(url, allow_redirects=True, timeout=30)
+        response = _get_with_retries(session, url, allow_redirects=True, timeout=30)
     except requests.RequestException as exc:
-        return None, 0, f"request failed: {exc}"
+        status = exc.response.status_code if exc.response is not None else 0
+        return None, status, f"request failed: {type(exc).__name__}"
 
     final_match = re.search(r"/orders/(\d+)", response.url)
     if final_match:
@@ -282,7 +324,7 @@ def fetch_library_packs(session: requests.Session, customer_id: str) -> list[dic
     base = LIBRARY_URL_TEMPLATE.format(customer_id=customer_id)
     while True:
         url = f"{base}?line_items_page={page}"
-        response = session.get(url, timeout=30)
+        response = _get_with_retries(session, url, timeout=30)
         if response.status_code in (302, 401, 403) or "login" in response.url.lower():
             sys.exit(f"{TAG_ERR} Authentication failed. Cookies may have expired. Re-export while logged in")
         response.raise_for_status()
@@ -322,7 +364,7 @@ _SIZE_TAIL_RE = re.compile(r"\s*\(\s*[\d.]+\s*(?:B|KB|MB|GB|TB)\s*\)\s*$", re.IG
 
 
 def parse_pack_page(session: requests.Session, pack_url: str, pack_title: str) -> list[RemoteFile]:
-    response = session.get(pack_url, timeout=30)
+    response = _get_with_retries(session, pack_url, timeout=30)
     response.raise_for_status()
     soup = BeautifulSoup(response.text, "html.parser")
     files: list[RemoteFile] = []
@@ -567,37 +609,117 @@ def _collect_prune_candidates(plan: list) -> tuple[list[Path], set[Path]]:
     return sorted(prune_set), new_version_paths
 
 
-def download_file(session: requests.Session, remote: RemoteFile, pack_dir: Path,
-                  pbar_position: int = 0) -> tuple[str, Path, Optional[str]]:
-    with session.get(remote.download_url, stream=True, allow_redirects=True, timeout=60) as response:
+def _download_once(session: requests.Session, remote: RemoteFile, pack_dir: Path,
+                   pbar_position: int, *, allow_resume: bool = True) -> tuple[str, Path, str]:
+    # Identify the asset independently of expiring signed download URLs.
+    identity = hashlib.sha256(json.dumps([
+        remote.pack_title, remote.base_name, remote.variant, remote.version
+    ]).encode("utf-8")).hexdigest()
+    metadata_path = pack_dir / f".synty-{identity}.part.json"
+    metadata = {}
+    if allow_resume and metadata_path.exists():
+        try:
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            if not isinstance(metadata, dict):
+                metadata = {}
+        except (ValueError, OSError):
+            metadata = {}
+
+    offset = 0
+    saved_filename = metadata.get("filename", "")
+    validator = metadata.get("validator", "")
+    if (isinstance(saved_filename, str) and saved_filename not in ("", ".", "..")
+            and not WINDOWS_ILLEGAL.search(saved_filename)
+            and isinstance(validator, str) and validator):
+        partial = pack_dir / (saved_filename + ".part")
+        if partial.is_file():
+            offset = partial.stat().st_size
+    headers = {"Accept-Encoding": "identity"}
+    if offset:
+        headers.update({"Range": f"bytes={offset}-", "If-Range": validator})
+
+    with session.get(remote.download_url, stream=True, allow_redirects=True,
+                     timeout=60, headers=headers) as response:
+        if offset and response.status_code == 416:
+            # A complete/stale partial is not proof of a valid download. Restart.
+            response.close()
+            return _download_once(session, remote, pack_dir, pbar_position, allow_resume=False)
         response.raise_for_status()
-        # prefer the filename from Content-Disposition
         content_disposition = response.headers.get("Content-Disposition", "")
         match = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)"?', content_disposition)
-        if match:
-            filename = requests.utils.unquote(match.group(1))
-        else:
-            filename = Path(urlparse(response.url).path).name
-        filename = WINDOWS_ILLEGAL.sub("_", filename)
+        filename = requests.utils.unquote(match.group(1)) if match else Path(urlparse(response.url).path).name
+        filename = WINDOWS_ILLEGAL.sub("_", filename).rstrip(" .")
+        if filename in ("", ".", ".."):
+            raise ValueError("The download response did not provide a valid filename.")
         out_path = pack_dir / filename
+        tmp_path = pack_dir / (filename + ".part")
+        encoding = response.headers.get("Content-Encoding", "identity").lower()
+        if encoding not in ("", "identity"):
+            raise ValueError("Unexpected compressed response; cannot safely verify download bytes.")
 
-        total = int(response.headers.get("Content-Length", 0))
+        etag = response.headers.get("ETag", "")
+        current_validator = etag if etag and not etag.startswith("W/") else response.headers.get("Last-Modified", "")
+        if response.status_code == 206:
+            content_range = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)",
+                                         response.headers.get("Content-Range", ""))
+            if not offset or not content_range or int(content_range[1]) != offset:
+                raise ValueError("Invalid Content-Range; partial download was not appended.")
+            if filename != saved_filename or (current_validator and current_validator != validator):
+                response.close()
+                return _download_once(session, remote, pack_dir, pbar_position, allow_resume=False)
+            total = int(content_range[3])
+            if int(content_range[2]) != total - 1 or offset >= total:
+                raise ValueError("Incomplete Content-Range; partial download was not appended.")
+        elif response.status_code == 200:
+            # If Range is ignored or If-Range no longer matches, replace the partial.
+            offset = 0
+            length = response.headers.get("Content-Length")
+            total = int(length) if length is not None else None
+        else:
+            raise ValueError(f"Unexpected download response (HTTP {response.status_code}).")
+
         hasher = hashlib.sha256()
-        tmp_path = out_path.with_suffix(out_path.suffix + ".part")
-        with open(tmp_path, "wb") as out_file, tqdm(
-            total=total or None, unit="B", unit_scale=True,
-            desc=f"Worker {pbar_position}: {filename[:40]}",
-            position=pbar_position, leave=False, ascii=" ░▒▓█",
-            dynamic_ncols=True, mininterval=0.2, disable=None,
-        ) as bar:
-            for chunk in response.iter_content(chunk_size=1024 * 256):
-                if not chunk:
-                    continue
-                out_file.write(chunk)
-                hasher.update(chunk)
-                bar.update(len(chunk))
+        if offset:
+            with tmp_path.open("rb") as previous:
+                for chunk in iter(lambda: previous.read(1024 * 1024), b""):
+                    hasher.update(chunk)
+        downloaded = offset
+        # Truncate a restarted partial before recording its new validator.
+        with tmp_path.open("ab" if offset else "wb") as out_file:
+            metadata_path.write_text(json.dumps({"filename": filename, "validator": current_validator}),
+                                     encoding="utf-8")
+            with tqdm(total=total, initial=offset, unit="B", unit_scale=True,
+                      desc=f"Worker {pbar_position}: {filename[:40]}",
+                      position=pbar_position, leave=False, ascii=" ░▒▓█",
+                      dynamic_ncols=True, mininterval=0.2, disable=None) as bar:
+                for chunk in response.iter_content(chunk_size=1024 * 256):
+                    if not chunk:
+                        continue
+                    out_file.write(chunk)
+                    hasher.update(chunk)
+                    downloaded += len(chunk)
+                    bar.update(len(chunk))
+        if total is not None and downloaded != total:
+            raise requests.exceptions.ChunkedEncodingError(
+                f"Download size mismatch: received {downloaded} of {total} bytes.")
         tmp_path.replace(out_path)
+        metadata_path.unlink(missing_ok=True)
         return ("ok", out_path, hasher.hexdigest())
+
+
+def download_file(session: requests.Session, remote: RemoteFile, pack_dir: Path,
+                  pbar_position: int = 0) -> tuple[str, Path, Optional[str]]:
+    for attempt in range(_REQUEST_ATTEMPTS):
+        try:
+            return _download_once(session, remote, pack_dir, pbar_position)
+        except requests.RequestException as exc:
+            if not _retryable(exc) or attempt == _REQUEST_ATTEMPTS - 1:
+                raise
+            delay = _retry_delay(exc, attempt)
+            tqdm.write(f"{TAG_INFO} Worker {pbar_position}: retrying {remote.base_name} "
+                       f"in {delay:g}s ({attempt + 1}/{_REQUEST_ATTEMPTS - 1}).")
+            time.sleep(delay)
+    raise AssertionError("unreachable")
 
 
 def main() -> int:

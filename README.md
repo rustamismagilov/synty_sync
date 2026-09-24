@@ -194,6 +194,10 @@ Press `Y` or `Enter` to start the download, anything else to abort.
 
 During downloads, the overall `Files` counter stays at the top and each active worker has a separate progress row showing its current filename, bytes transferred, speed, and ETA. Rows are reused as files finish. Progress bars are disabled when output is redirected rather than displayed in a terminal.
 
+Temporary network failures and HTTP 429/500/502/503/504 responses are retried up to three times automatically. Retry delays increase between attempts and honor `Retry-After` up to 60 seconds. The manual retry prompt remains available after these attempts are exhausted.
+
+Interrupted downloads retain their `.part` file and a small `.synty-*.part.json` record. On retry or a later run, the script resumes when the server supports byte ranges and provides an ETag or Last-Modified validator. If the file changes, resume is unsupported, or no validator is available, the download restarts. Legacy partial files without resume metadata also restart. Completed files are only replaced after the transfer finishes and its advertised size has been checked.
+
 After download finishes:
 
 - If all files are OK, you will see: `[✓] Done.`
@@ -205,6 +209,6 @@ A `manifest.json` is written into `--path` recording every successful download (
 
 ### Known issues
 
-- **HTTP 503 mid-download**: Synty's CDN occasionally rate-limits. First, just wait a few minutes and let the limit reset. Then use the retry prompt at the end of the run, or rerun with `--workers 2` to reduce concurrency.
+- **Repeated HTTP 429/503 failures**: after automatic retries are exhausted, wait a few minutes, then use the retry prompt or rerun with `--workers 2` to reduce concurrency.
 - **`[WinError 32]` on rename**: Windows antivirus briefly locks the freshly downloaded `.part` file. The retry prompt at the end of the run almost always clears it.
 - **`Could not detect customer id`**: cookies.txt is missing required entries or expired. Repeat the Cookies setup step.
