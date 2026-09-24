@@ -146,7 +146,7 @@ Want to keep an old version forever? Rename it to include `_ARCHIVED`, `_BACKUP`
 
 If any pack scan or download fails, pruning is skipped for the entire run so existing copies are preserved. Incomplete `.part` downloads never count as installed files. Distinct source variants such as `Source_Files` and `Source_Sprites` are tracked separately, including with `--latest-only` and `--prune-old`.
 
-`--latest-only` collapses multiple engine-version slots into one group keyed by **engine family** (Unity / Unreal / Godot / Source). The newest `(engine_version, pack_version)` wins. So an asset with Unreal 4.25, 5.0, and 5.4 builds will plan only the 5.4 build under `--latest-only`.
+`--latest-only` collapses engine versions into one group per **engine family** (Unity / Unreal / Godot), while keeping distinct source variants separate. The newest `(engine_version, pack_version)` wins within each group. So an asset with Unreal 4.25, 5.0, and 5.4 builds will plan only the 5.4 build under `--latest-only`.
 
 `--no-icons` excludes ICON files. `--formats` excludes engine variants you don't want, but never affects icons, so use both flags together if needed.
 
@@ -206,6 +206,8 @@ After download finishes:
 Incomplete runs report the failed scan, download, and prune counts and exit with code 1. Successful runs exit with code 0; interruption with `Ctrl+C` exits with code 130. A dry run also exits with code 1 if any pack scan fails.
 
 A `manifest.json` is written into `--path` recording every successful download (sha256, size, version, action).
+
+Manifest and resume records are saved through a temporary file in the same directory, flushed to disk, and replaced atomically. A failed save preserves the previous record. If an existing manifest is malformed, the script stops with a repair message instead of overwriting it.
 
 ### Known issues
 

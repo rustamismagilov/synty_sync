@@ -3,19 +3,21 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import sys
+import tempfile
 import textwrap
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from http.cookiejar import MozillaCookieJar, LoadError
 from pathlib import Path
 from queue import Queue
 from typing import Optional
-from urllib.parse import urljoin, urlparse, parse_qs
+from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -71,6 +73,35 @@ def _wrapped_table_row(cells, widths) -> str:
         ) + " │"
         for line in range(max(map(len, columns)))
     )
+
+
+def _write_json_atomic(path: Path, data: dict) -> None:
+    """Leave the previous record intact if serialization or replacement fails."""
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=path.name + ".", suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(data, stream, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _load_manifest(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, UnicodeError) as exc:
+        raise ValueError(f"Cannot read manifest {path}: invalid JSON. "
+                         "The existing file was left untouched; restore or repair it before retrying.") from exc
+    if not isinstance(manifest, dict) or any(not isinstance(value, dict) for value in manifest.values()):
+        raise ValueError(f"Invalid manifest structure in {path}. The existing file was left untouched.")
+    return manifest
 
 
 @dataclass
@@ -753,8 +784,7 @@ def _download_once(session: requests.Session, remote: RemoteFile, pack_dir: Path
         downloaded = offset
         # Truncate a restarted partial before recording its new validator.
         with tmp_path.open("ab" if offset else "wb") as out_file:
-            metadata_path.write_text(json.dumps({"filename": filename, "validator": current_validator}),
-                                     encoding="utf-8")
+            _write_json_atomic(metadata_path, {"filename": filename, "validator": current_validator})
             with tqdm(total=total, initial=offset, unit="B", unit_scale=True,
                       desc=f"Worker {pbar_position}: {filename[:40]}",
                       position=pbar_position, leave=False, ascii=" ░▒▓█",
@@ -1013,7 +1043,7 @@ def main() -> int:
         return 1 if scan_failures else 0
 
     manifest_path = root / "manifest.json"
-    manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
+    manifest = _load_manifest(manifest_path)
     failed_items: list = []
     downloaded_paths: set[Path] = set()
 
@@ -1091,7 +1121,7 @@ def main() -> int:
                         "downloaded_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                         "action": action,
                     }
-                    manifest_path.write_text(json.dumps(manifest, indent=2))
+                    _write_json_atomic(manifest_path, manifest)
 
             if not failed_items:
                 break
@@ -1132,7 +1162,7 @@ def main() -> int:
                 except OSError as exc:
                     tqdm.write(f"  {TAG_ERR} could not prune {path.name}: {exc}")
                     failures += 1
-            manifest_path.write_text(json.dumps(manifest, indent=2))
+            _write_json_atomic(manifest_path, manifest)
             if failures:
                 prune_failures = failures
                 print(f"{TAG_ERR} {failures} prune(s) failed.")
