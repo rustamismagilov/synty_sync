@@ -11,7 +11,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, asdict
 from email.utils import parsedate_to_datetime
-from http.cookiejar import MozillaCookieJar
+from http.cookiejar import MozillaCookieJar, LoadError
 from pathlib import Path
 from queue import Queue
 from typing import Optional
@@ -223,7 +223,11 @@ def make_session(cookies_path: Path) -> requests.Session:
         sys.exit(f"{TAG_ERR} Cookies file not found: {cookies_path}\n"
                  f"    Export your syntystore.com cookies as Netscape format and save here.")
     jar = MozillaCookieJar(str(cookies_path))
-    jar.load(ignore_discard=True, ignore_expires=True)
+    try:
+        jar.load(ignore_discard=True, ignore_expires=True)
+    except (LoadError, OSError, UnicodeError):
+        sys.exit(f"{TAG_ERR} Cannot read cookies file: {cookies_path}. "
+                 "Export it in Netscape cookies.txt format.")
     session = requests.Session()
     session.cookies = jar
     session.headers.update(DEFAULT_HEADERS)
@@ -231,6 +235,8 @@ def make_session(cookies_path: Path) -> requests.Session:
 
 
 def _retryable(exc: requests.RequestException) -> bool:
+    if isinstance(exc, requests.exceptions.SSLError):
+        return False
     if isinstance(exc, requests.HTTPError):
         return exc.response is not None and exc.response.status_code in _RETRY_STATUSES
     return isinstance(exc, (requests.ConnectionError, requests.Timeout,
@@ -268,12 +274,53 @@ def _get_with_retries(session: requests.Session, url: str, **kwargs) -> requests
     raise AssertionError("unreachable")
 
 
+def _describe_error(exc: Exception) -> str:
+    """Explain request failures without exposing cookies or signed query strings."""
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        code = exc.response.status_code
+        if code == 429:
+            return "Rate limited (HTTP 429). Wait before retrying or reduce --workers."
+        if code == 401:
+            return "Authentication required (HTTP 401). Re-export cookies from your logged-in library."
+        if code == 403:
+            return "Access refused (HTTP 403). Check access in your browser; cookie expiry is not confirmed."
+        if code >= 500:
+            return f"Server error (HTTP {code}). Try again later."
+        return f"Request failed (HTTP {code})."
+    if isinstance(exc, requests.exceptions.SSLError):
+        return "TLS certificate verification failed. Check your certificate/proxy configuration."
+    if isinstance(exc, requests.Timeout):
+        return "Network request timed out. Check connectivity and try again."
+    if isinstance(exc, requests.ConnectionError):
+        return "Network connection failed. Check your connection, DNS, and proxy settings."
+    if isinstance(exc, requests.RequestException):
+        return f"Network transfer failed ({type(exc).__name__})."
+    return str(exc)
+
+
+def _is_login_url(url: str) -> bool:
+    return bool(re.search(r"/(?:login|sign-in|signin)(?:/|$)", urlparse(url).path, re.I))
+
+
+def _is_login_page(response: requests.Response) -> bool:
+    if _is_login_url(response.url):
+        return True
+    soup = BeautifulSoup(response.text, "html.parser")
+    return bool(soup.select_one(
+        'form[action*="/account/login"], form[action*="/authentication/login"]'))
+
+
+def _require_authenticated_page(response: requests.Response) -> None:
+    if _is_login_page(response):
+        raise ValueError("Synty returned a sign-in page. Export cookies from your logged-in downloads library.")
+
+
 _CUSTOMER_ID_PATTERNS = (
     re.compile(r"/apps/downloads/orders/(\d+)"),
+    re.compile(r"/apps/downloads/customers/(\d+)"),
     re.compile(r"gid://shopify/Customer/(\d+)"),
     re.compile(r'"customer_id"\s*:\s*"?(\d+)'),
     re.compile(r'data-customer-id="(\d+)"'),
-    re.compile(r"/orders/(\d+)"),
 )
 
 
@@ -283,9 +330,11 @@ def _probe_for_customer_id(session: requests.Session, url: str) -> tuple[Optiona
         response = _get_with_retries(session, url, allow_redirects=True, timeout=30)
     except requests.RequestException as exc:
         status = exc.response.status_code if exc.response is not None else 0
-        return None, status, f"request failed: {type(exc).__name__}"
+        return None, status, _describe_error(exc)
 
-    final_match = re.search(r"/orders/(\d+)", response.url)
+    if _is_login_page(response):
+        return None, response.status_code, "Synty returned a sign-in page."
+    final_match = re.search(r"/apps/downloads/(?:orders|customers)/(\d+)", urlparse(response.url).path)
     if final_match:
         return final_match.group(1), response.status_code, f"HTTP {response.status_code}"
 
@@ -294,7 +343,8 @@ def _probe_for_customer_id(session: requests.Session, url: str) -> tuple[Optiona
         if body_match:
             return body_match.group(1), response.status_code, f"HTTP {response.status_code}"
 
-    return None, response.status_code, f"HTTP {response.status_code}, final={response.url}"
+    destination = urlparse(response.url)
+    return None, response.status_code, f"HTTP {response.status_code}, no customer ID at {destination.hostname}{destination.path}"
 
 
 def detect_customer_id(session: requests.Session) -> str:
@@ -308,14 +358,27 @@ def detect_customer_id(session: requests.Session) -> str:
         "https://account.syntystore.com/orders",
     )
     statuses: list[int] = []
+    diagnostics: list[str] = []
     for url in probes:
-        customer_id, status, _debug = _probe_for_customer_id(session, url)
+        customer_id, status, debug = _probe_for_customer_id(session, url)
         statuses.append(status)
+        diagnostics.append(f"    {url}: {debug}")
         if customer_id:
             return customer_id
-    if statuses and all(code == 429 for code in statuses):
-        sys.exit(f"{TAG_INFO} Rate-limited by Synty's CDN (HTTP 429). Wait a few minutes and try again. Reduce --workers if it keeps happening.")
-    sys.exit(f"{TAG_INFO} cookies.txt is likely expired. Repeat the Cookies setup step.")
+    if 429 in statuses:
+        reason = "Rate limited by Synty (HTTP 429). Wait a few minutes before retrying."
+    elif any(code >= 500 for code in statuses):
+        reason = "Synty returned server errors. Try again later."
+    elif all(code == 0 for code in statuses):
+        reason = "Could not reach Synty. Check the network, DNS, proxy, or TLS errors below."
+    elif 401 in statuses or any("sign-in page" in line for line in diagnostics):
+        reason = ("Synty requires sign-in. Export cookies from your logged-in downloads library, "
+                  "including session/HttpOnly cookies and account.syntystore.com cookies when needed.")
+    elif 403 in statuses:
+        reason = "Synty refused access (HTTP 403). Check access in your browser; cookie expiry is not confirmed."
+    else:
+        reason = "Could not detect your customer ID. Synty's page layout or login flow may have changed."
+    sys.exit(f"{TAG_ERR} {reason}\n" + "\n".join(diagnostics))
 
 
 def fetch_library_packs(session: requests.Session, customer_id: str) -> list[dict]:
@@ -325,13 +388,12 @@ def fetch_library_packs(session: requests.Session, customer_id: str) -> list[dic
     while True:
         url = f"{base}?line_items_page={page}"
         response = _get_with_retries(session, url, timeout=30)
-        if response.status_code in (302, 401, 403) or "login" in response.url.lower():
-            sys.exit(f"{TAG_ERR} Authentication failed. Cookies may have expired. Re-export while logged in")
-        response.raise_for_status()
+        _require_authenticated_page(response)
         soup = BeautifulSoup(response.text, "html.parser")
         items = soup.select("a.sky-pilot-list-item")
         if not items:
-            break
+            raise ValueError("No library entries found. Cannot confirm the library is empty; "
+                             "check your login or whether Synty's page layout changed.")
         for link in items:
             heading = link.select_one(".sky-pilot-file-heading")
             title = heading.get_text(strip=True) if heading else link.get_text(strip=True)
@@ -343,7 +405,7 @@ def fetch_library_packs(session: requests.Session, customer_id: str) -> list[dic
             break
         page += 1
         if page > 100:  # safety
-            break
+            raise ValueError("Library pagination exceeded 100 pages; scan is incomplete.")
     return packs
 
 
@@ -365,7 +427,7 @@ _SIZE_TAIL_RE = re.compile(r"\s*\(\s*[\d.]+\s*(?:B|KB|MB|GB|TB)\s*\)\s*$", re.IG
 
 def parse_pack_page(session: requests.Session, pack_url: str, pack_title: str) -> list[RemoteFile]:
     response = _get_with_retries(session, pack_url, timeout=30)
-    response.raise_for_status()
+    _require_authenticated_page(response)
     soup = BeautifulSoup(response.text, "html.parser")
     files: list[RemoteFile] = []
 
@@ -645,6 +707,11 @@ def _download_once(session: requests.Session, remote: RemoteFile, pack_dir: Path
             response.close()
             return _download_once(session, remote, pack_dir, pbar_position, allow_resume=False)
         response.raise_for_status()
+        if _is_login_url(response.url):
+            raise ValueError("Download redirected to sign-in. Re-export cookies from your logged-in library.")
+        content_type = response.headers.get("Content-Type", "").split(";")[0].lower()
+        if content_type in ("text/html", "application/xhtml+xml") and not remote.base_name.lower().endswith((".html", ".htm")):
+            raise ValueError("Received an HTML page instead of the asset. Check your login and browser access.")
         content_disposition = response.headers.get("Content-Disposition", "")
         match = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)"?', content_disposition)
         filename = requests.utils.unquote(match.group(1)) if match else Path(urlparse(response.url).path).name
@@ -784,7 +851,7 @@ def main() -> int:
         try:
             return pack, parse_pack_page(session, pack["url"], pack["title"]), None
         except Exception as exc:
-            return pack, None, str(exc)
+            return pack, None, _describe_error(exc)
 
     status = tqdm(total=0, position=1, leave=False, bar_format="{desc}")
     with ThreadPoolExecutor(max_workers=args.workers) as executor:
@@ -980,7 +1047,7 @@ def main() -> int:
                 _, path, sha = download_file(session, remote, pack_dir, pbar_position=position)
                 return (item, path, sha, None)
             except Exception as exc:
-                return (item, None, None, str(exc))
+                return (item, None, None, _describe_error(exc))
             finally:
                 progress_slots.put(position)
 
@@ -1084,7 +1151,7 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except (requests.RequestException, OSError, ValueError) as exc:
-        print(f"{TAG_ERR} Sync failed: {exc}")
+        print(f"{TAG_ERR} Sync failed: {_describe_error(exc)}")
         sys.exit(1)
     except KeyboardInterrupt:
         print(f"\n{TAG_INFO} Interrupted by user")

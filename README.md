@@ -32,7 +32,7 @@ The script authenticates by reading cookies your browser already has after you l
 3. While on syntystore.com, click the extension and export cookies as `cookies.txt`.
 4. Save it next to `synty_sync.py` (or pass `--cookies "path/to/cookies.txt"`).
 
-When cookies expire, the script reports "Could not detect customer id" or "Authentication failed". Repeat the process to refresh.
+If Synty returns a sign-in page or HTTP 401, open your downloads library in the browser and re-export cookies there, including session and HttpOnly cookies (and account.syntystore.com cookies when needed). Network/TLS failures, rate limits, access refusals, server errors, and unrecognized pages are reported separately. Customer-ID detection failures include diagnostics for each checked URL, without cookie values or signed query strings.
 
 ### CLI flags
 
@@ -211,4 +211,5 @@ A `manifest.json` is written into `--path` recording every successful download (
 
 - **Repeated HTTP 429/503 failures**: after automatic retries are exhausted, wait a few minutes, then use the retry prompt or rerun with `--workers 2` to reduce concurrency.
 - **`[WinError 32]` on rename**: Windows antivirus briefly locks the freshly downloaded `.part` file. The retry prompt at the end of the run almost always clears it.
-- **`Could not detect customer id`**: cookies.txt is missing required entries or expired. Repeat the Cookies setup step.
+- **`Could not detect your customer ID`**: check the per-page diagnostics. A changed page layout can also cause this; cookie expiry is not assumed.
+- **Empty/unrecognized library page**: the script stops rather than claiming the library is up to date. An actually empty library may also trigger this message; check it in the browser.
