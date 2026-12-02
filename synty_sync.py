@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 import argparse
+import functools
 import hashlib
+import io
 import json
 import os
 import re
@@ -10,6 +12,7 @@ import sys
 import tempfile
 import textwrap
 import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
@@ -75,6 +78,24 @@ def _wrapped_table_row(cells, widths) -> str:
     )
 
 
+def _print_table(headers: tuple[str, ...], blocks: list[list[tuple[str, ...]]]) -> None:
+    """Rows inside one block are printed together, with separators only between blocks."""
+    rows = [headers, *(row for block in blocks for row in block)]
+    widths = _fit_table_widths([max(len(row[column]) for row in rows)
+                                for column in range(len(headers))])
+
+    def hline(left: str, mid: str, right: str) -> str:
+        return left + mid.join("─" * (width + 2) for width in widths) + right
+
+    print(hline("╭", "┬", "╮"))
+    print(_wrapped_table_row(headers, widths))
+    for block in blocks:
+        print(hline("├", "┼", "┤"))
+        for row in block:
+            print(_wrapped_table_row(row, widths))
+    print(hline("╰", "┴", "╯"))
+
+
 def _write_json_atomic(path: Path, data: dict) -> None:
     """Leave the previous record intact if serialization or replacement fails."""
     temporary = None
@@ -113,6 +134,11 @@ class RemoteFile:
     size_str: str              # raw "(105 MB)"
     download_url: str
     is_icon: bool = False
+    detected_family: Optional[str] = None  # set when the name alone does not state the engine
+
+    @property
+    def family(self) -> Optional[str]:
+        return _family_from_name(self.variant) or self.detected_family
 
     @property
     def variant_slot(self) -> str:
@@ -136,6 +162,10 @@ class LocalFile:
     base_name: str
     variant: Optional[str]
     version: Optional[str]
+
+    @property
+    def family(self) -> Optional[str]:
+        return _family_from_name(self.variant) or _family_from_file(self.path)
 
 
 def _format_bytes(n: float) -> str:
@@ -165,46 +195,53 @@ _BAR_FMT = ("{desc}: {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} "
             "[RUN {elapsed}, ETA {remaining}, TOTAL @TOTAL@]")
 
 
-def _guess_ext(variant: Optional[str]) -> str:
+_ENGINE_KEYWORDS = (("unity", "Unity"), ("unreal", "Unreal"), ("ue", "Unreal"), ("godot", "Godot"))
+
+
+def _family_from_name(variant: Optional[str]) -> Optional[str]:
+    """Engine family the name states outright, or None when the name does not say."""
     if not variant:
-        return ""
+        return "SOURCE"
     variant_lower = variant.lower()
-    if variant_lower.startswith("unity"):
-        return ".unitypackage"
-    if variant_lower.startswith(("unreal", "ue", "godot", "source")):
-        return ".zip"
-    return ""
+    if "source" in variant_lower:
+        return "SOURCE"
+    for keyword, family in _ENGINE_KEYWORDS:
+        if variant_lower.startswith(keyword):
+            return family
+    return None
+
+
+def _family_from_listing(names: list[str]) -> str:
+    """Engine family of an archive, judged by the project files inside it."""
+    lowered = [name.lower() for name in names]
+    if any(name.endswith((".uproject", ".uasset")) for name in lowered):
+        return "Unreal"
+    if any(name.endswith(("project.godot", ".tscn")) for name in lowered):
+        return "Godot"
+    if any(name.endswith(".unitypackage") for name in lowered):
+        return "Unity"
+    return "SOURCE"
+
+
+@functools.lru_cache(maxsize=None)
+def _family_from_file(path: Path) -> Optional[str]:
+    suffix = path.suffix.lower()
+    if suffix == ".unitypackage":
+        return "Unity"
+    if suffix == ".zip":
+        try:
+            with zipfile.ZipFile(path) as archive:
+                return _family_from_listing(archive.namelist())
+        except (zipfile.BadZipFile, OSError):
+            return None
+    return None
 
 
 def _detect_format(remote: "RemoteFile") -> str:
     if remote.is_icon:
         return "icon"
-    if remote.variant:
-        variant_lower = remote.variant.lower()
-        if variant_lower.startswith("unity"):
-            return "unity"
-        if variant_lower.startswith(("unreal", "ue")):
-            return "unreal"
-        if variant_lower.startswith("godot"):
-            return "godot"
-        if variant_lower.startswith("source"):
-            return "source"
-    return "source"
-
-
-def _engine_family(variant: Optional[str]) -> str:
-    if not variant:
-        return "SOURCE"
-    variant_lower = variant.lower()
-    if variant_lower.startswith("unity"):
-        return "Unity"
-    if variant_lower.startswith(("unreal", "ue")):
-        return "Unreal"
-    if variant_lower.startswith("godot"):
-        return "Godot"
-    if variant_lower.startswith("source"):
-        return "SOURCE"
-    return variant
+    formats = {"Unity": "unity", "Unreal": "unreal", "Godot": "godot"}
+    return formats.get(remote.family, "source")
 
 
 def _engine_version_tuple(variant: Optional[str]) -> tuple[int, ...]:
@@ -213,11 +250,15 @@ def _engine_version_tuple(variant: Optional[str]) -> tuple[int, ...]:
     return tuple(int(num) for num in re.findall(r"\d+", variant))
 
 
-def _variant_group(variant: Optional[str]) -> str:
+def _variant_key(variant: str) -> str:
+    return re.sub(r"[._]", "", variant.lower())
+
+
+def _variant_group(variant: Optional[str], family: Optional[str]) -> str:
     """Group engine releases together, but keep distinct source assets apart."""
-    if variant and variant.lower().startswith("source"):
-        return variant.lower().replace("_", "")
-    return _engine_family(variant).lower()
+    if variant and family in ("SOURCE", None):
+        return _variant_key(variant)
+    return (family or "").lower()
 
 
 def filter_latest_only(remote_files: list["RemoteFile"]) -> list["RemoteFile"]:
@@ -228,7 +269,7 @@ def filter_latest_only(remote_files: list["RemoteFile"]) -> list["RemoteFile"]:
         if remote.is_icon:
             groups.setdefault((remote.base_name, "ICON"), []).append(remote)
             continue
-        groups.setdefault((remote.base_name, _variant_group(remote.variant)), []).append(remote)
+        groups.setdefault((remote.base_name, _variant_group(remote.variant, remote.family)), []).append(remote)
 
     kept: list[RemoteFile] = []
     for files in groups.values():
@@ -246,7 +287,9 @@ def expected_filename(remote: "RemoteFile", existing_paths: list[Path]) -> str:
     base = "_".join(filter(None, [remote.base_name, remote.variant, remote.version]))
     if existing_paths:
         return base + existing_paths[0].suffix
-    return base + _guess_ext(remote.variant)
+    if not remote.variant or not remote.family:
+        return base
+    return base + (".unitypackage" if remote.family == "Unity" else ".zip")
 
 
 def make_session(cookies_path: Path) -> requests.Session:
@@ -608,6 +651,95 @@ def version_tuple(version_str: Optional[str]) -> tuple[int, ...]:
     return tuple(int(num) for num in re.findall(r"\d+", version_str))
 
 
+_ARCHIVE_TAIL_BYTES = 64 * 1024
+
+
+class _RemoteFileReader(io.RawIOBase):
+    """Read-only, seekable view of a download, fetched in byte ranges on demand."""
+
+    def __init__(self, session: requests.Session, link: str) -> None:
+        # One request for the end of the file follows the link to the real file,
+        # reports its size, and usually covers a whole zip directory.
+        self._session = session
+        response = self._fetch(link, f"bytes=-{_ARCHIVE_TAIL_BYTES}")
+        self.url = response.url
+        self._tail = response.content
+        self._size = int(response.headers["Content-Range"].rsplit("/", 1)[1])
+        self._tail_start = self._size - len(self._tail)
+        self._position = 0
+
+    def _fetch(self, url: str, byte_range: str) -> requests.Response:
+        response = _get_with_retries(self._session, url, stream=True, timeout=60,
+                                     headers={"Range": byte_range, "Accept-Encoding": "identity"})
+        if _is_login_url(response.url):
+            response.close()
+            raise ValueError("Download redirected to sign-in. Re-export cookies from your logged-in library.")
+        if response.status_code != 206 or "/" not in response.headers.get("Content-Range", ""):
+            response.close()
+            raise ValueError("The file host did not allow a partial read, so the file cannot be identified.")
+        return response
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._position
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        start = {io.SEEK_SET: 0, io.SEEK_CUR: self._position, io.SEEK_END: self._size}[whence]
+        self._position = max(0, start + offset)
+        return self._position
+
+    def readinto(self, buffer) -> int:
+        end = min(self._position + len(buffer), self._size)
+        if self._position >= end:
+            return 0
+        if self._position >= self._tail_start:
+            data = self._tail[self._position - self._tail_start:end - self._tail_start]
+        else:
+            data = self._fetch(self.url, f"bytes={self._position}-{end - 1}").content
+        buffer[:len(data)] = data
+        self._position += len(data)
+        return len(data)
+
+
+def _probe_remote_family(session: requests.Session, remote: RemoteFile) -> str:
+    """Identify a file from its download link without downloading it."""
+    reader = _RemoteFileReader(session, remote.download_url)
+    suffix = Path(urlparse(reader.url).path).suffix.lower()
+    if suffix == ".unitypackage":
+        return "Unity"
+    if suffix != ".zip":
+        return "SOURCE"
+    try:
+        with zipfile.ZipFile(reader) as archive:
+            return _family_from_listing(archive.namelist())
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"Cannot identify {remote.base_name}: its archive listing is unreadable.") from exc
+
+
+def identify_families(session: requests.Session, remote_files: list[RemoteFile], pack_dir: Path) -> None:
+    """When a name does not state the engine, look at the file itself: a local copy first, else the link."""
+    local_files: Optional[list[LocalFile]] = None
+    for remote in remote_files:
+        if remote.is_icon or remote.family:
+            continue
+        if local_files is None:
+            local_files = [local for child in (pack_dir.iterdir() if pack_dir.is_dir() else ())
+                           if child.is_file() and (local := parse_local_filename(child))]
+        for local in local_files:
+            if (local.base_name.lower() == remote.base_name.lower()
+                    and _variant_key(local.variant) == _variant_key(remote.variant)):
+                remote.detected_family = _family_from_file(local.path)
+                if remote.detected_family:
+                    break
+        if not remote.detected_family:
+            remote.detected_family = _probe_remote_family(session, remote)
+
+
 def decide_action(remote: RemoteFile, pack_dir: Path, force: bool) -> tuple[str, list[Path]]:
     if force:
         return ("first-download", [])
@@ -632,7 +764,7 @@ def decide_action(remote: RemoteFile, pack_dir: Path, force: bool) -> tuple[str,
             continue
         # e.g. remote Unity_2022_3_v1_1_0 is an upgrade of local Unity_2021_3_v1_0_4
         if remote.variant and local.variant:
-            if _variant_group(local.variant) != _variant_group(remote.variant):
+            if _variant_group(local.variant, local.family) != _variant_group(remote.variant, remote.family):
                 continue
         local_key = (_engine_version_tuple(local.variant), version_tuple(local.version))
         same_slot.append((local, local_key))
@@ -686,7 +818,7 @@ def _collect_prune_candidates(plan: list) -> tuple[list[Path], set[Path]]:
             local = parse_local_filename(child)
             if not local or local.variant == "ICON":
                 continue
-            family = _variant_group(local.variant)
+            family = _variant_group(local.variant, local.family)
             slot_key = (local.base_name.lower(), family, child.suffix.lower())
             composite = (_engine_version_tuple(local.variant), version_tuple(local.version))
             groups.setdefault(slot_key, []).append((child, composite))
@@ -819,6 +951,97 @@ def download_file(session: requests.Session, remote: RemoteFile, pack_dir: Path,
     raise AssertionError("unreachable")
 
 
+def _sha256_file(path: Path, progress: tqdm) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            hasher.update(chunk)
+            progress.update(len(chunk))
+    return hasher.hexdigest()
+
+
+def verify_library(root: Path, pack_filters: list[str]) -> int:
+    """Re-hash files recorded in the manifest. Works offline and changes nothing on disk."""
+    manifest_path = root / "manifest.json"
+    if not manifest_path.is_file():
+        print(f"{TAG_ERR} No manifest.json in {root}. Only files downloaded by this script can be verified.")
+        return 1
+    try:
+        manifest = _load_manifest(manifest_path)
+    except ValueError as exc:
+        print(f"{TAG_ERR} Verify failed: {exc}")
+        return 1
+    wants = [wanted.lower() for wanted in pack_filters]
+    selected = {key: entry for key, entry in manifest.items()
+                if not wants or any(wanted in str(entry.get("pack", "")).lower() for wanted in wants)}
+    if not selected:
+        print(f"{TAG_INFO} Nothing to verify. No manifest records match the current filters.")
+        return 0
+
+    to_hash: list[tuple[Path, dict]] = []
+    problems: list[tuple[str, str, str]] = []
+    missing = unhashed = total_bytes = 0
+    for key, entry in selected.items():
+        path = root / key
+        if not isinstance(entry.get("sha256"), str):
+            unhashed += 1
+        elif not path.is_file():
+            missing += 1
+            problems.append(("[missing]", str(entry.get("pack", "")), path.name))
+        else:
+            to_hash.append((path, entry))
+            try:
+                total_bytes += path.stat().st_size
+            except OSError:
+                pass
+
+    print(f"{TAG_INFO} Verifying {len(to_hash)} files ({_format_bytes(total_bytes)}) against manifest.json...")
+    matched = failed = 0
+    with tqdm(total=total_bytes, unit="B", unit_scale=True, desc="Verifying", ascii=" ░▒▓█",
+              dynamic_ncols=True, mininterval=0.2, disable=None) as bar:
+        for path, entry in to_hash:
+            try:
+                digest = _sha256_file(path, bar)
+            except OSError:
+                digest = None
+            if digest == entry["sha256"].lower():
+                matched += 1
+            else:
+                failed += 1
+                problems.append(("[unreadable]" if digest is None else "[corrupted]",
+                                 str(entry.get("pack", "")), path.name))
+
+    # Files that predate the manifest have no checksum to compare against.
+    recorded = {os.path.normcase(key) for key in manifest}
+    folders = ({root / Path(key).parts[0] for key in selected} if wants
+               else set(root.iterdir()))
+    unrecorded = 0
+    for folder in folders:
+        if not folder.is_dir():
+            continue
+        for child in folder.iterdir():
+            if (child.is_file() and not child.name.lower().endswith((".part", ".part.json"))
+                    and os.path.normcase(str(child.relative_to(root))) not in recorded):
+                unrecorded += 1
+
+    if problems:
+        print()
+        _print_table(("Status", "Pack", "File"), [[row] for row in sorted(problems)])
+    if matched:
+        print(f"{TAG_OK} {matched} file(s) match their recorded checksum.")
+    if failed:
+        print(f"{TAG_ERR} {failed} file(s) are corrupted or unreadable. "
+              'Re-download them with --pack "<pack title>" --force.')
+    if missing:
+        print(f"{TAG_INFO} {missing} file(s) recorded in the manifest are no longer on disk.")
+    if unhashed:
+        print(f"{TAG_INFO} {unhashed} manifest record(s) have no checksum and were skipped.")
+    if unrecorded:
+        print(f"{TAG_INFO} {unrecorded} other file(s) in the checked folders are not in the manifest "
+              "and were not verified.")
+    return 1 if failed else 0
+
+
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -839,12 +1062,19 @@ def main() -> int:
                         help="Per pack, keep only the newest version of EACH engine family")
     parser.add_argument("--prune-old", action="store_true",
                         help="After a new-version download, delete older same-slot files on disk. Use --dry-run to preview.")
+    parser.add_argument("--verify", action="store_true",
+                        help="Check downloaded files against the checksums in manifest.json, then exit. "
+                             "Needs no cookies or network. Honors --pack.")
     parser.add_argument("--workers", type=int, default=4, help="Concurrent downloads (default 4)")
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("--workers must be at least 1")
 
     root = Path(args.path)
+    if args.verify:
+        if not root.is_dir():
+            sys.exit(f"{TAG_ERR} Path not found: {root}")
+        return verify_library(root, args.pack)
     try:
         if not args.dry_run:
             root.mkdir(parents=True, exist_ok=True)
@@ -873,19 +1103,21 @@ def main() -> int:
     if args.formats:
         fmt_filter = {name.strip().lower() for name in args.formats.split(",") if name.strip()}
 
-    plan = []  # list of (remote, pack_dir, action, existing_paths)
+    plan_by_pack: dict[int, list] = {}  # scans finish in any order, the plan keeps library order
     total_bytes = 0
     scan_failures = 0
 
     def _parse_one(pack):
         try:
-            return pack, parse_pack_page(session, pack["url"], pack["title"]), None
+            remote_files = parse_pack_page(session, pack["url"], pack["title"])
+            identify_families(session, remote_files, find_or_make_pack_dir(root, pack["title"], dry_run=True))
+            return pack, remote_files, None
         except Exception as exc:
             return pack, None, _describe_error(exc)
 
     status = tqdm(total=0, position=1, leave=False, bar_format="{desc}")
     with ThreadPoolExecutor(max_workers=args.workers) as executor:
-        futures = [executor.submit(_parse_one, pack) for pack in packs]
+        futures = {executor.submit(_parse_one, pack): index for index, pack in enumerate(packs)}
         pbar = tqdm(as_completed(futures), total=len(futures), desc="Gathering info",
                     ascii=" ░▒▓█", bar_format=_BAR_FMT.replace("@TOTAL@", "0B"))
         for future in pbar:
@@ -898,6 +1130,7 @@ def main() -> int:
             if args.latest_only:
                 remote_files = filter_latest_only(remote_files)
             pack_dir = find_or_make_pack_dir(root, pack["title"], dry_run=True)
+            entries = plan_by_pack.setdefault(futures[future], [])
             for remote in remote_files:
                 if args.no_icons and remote.is_icon:
                     continue
@@ -905,11 +1138,13 @@ def main() -> int:
                     continue
                 total_bytes += _parse_size_str(remote.size_str)
                 action, existing_paths = decide_action(remote, pack_dir, args.force)
-                plan.append((remote, pack_dir, action, existing_paths))
+                entries.append((remote, pack_dir, action, existing_paths))
             pbar.bar_format = _BAR_FMT.replace("@TOTAL@", _format_bytes(total_bytes))
     status.set_description_str("")
     status.refresh()
     status.close()
+    # list of (remote, pack_dir, action, existing_paths)
+    plan = [entry for index in sorted(plan_by_pack) for entry in plan_by_pack[index]]
 
     counts: dict[str, int] = {}
     sizes: dict[str, int] = {}
@@ -931,111 +1166,42 @@ def main() -> int:
                 pass
     prune_count = len(prune_paths)
 
-    def _print_summary() -> None:
-        sum_rows: list[tuple[str, str]] = []
-        for action, count in sorted(counts.items()):
-            sum_rows.append((action, f"{count} ({_format_bytes(sizes.get(action, 0))})"))
-        if args.prune_old and prune_count:
-            sum_rows.append(("prune", f"{prune_count} ({_format_bytes(prune_bytes)})"))
-        sum_rows.append((
-            "TOTAL TO DOWNLOAD:",
-            f"{len(to_download)} ({_format_bytes(total_dl_bytes)})",
-        ))
-        sum_headers = ("Action", "Count")
-        label_w = max(len(sum_headers[0]), max((len(label) for label, _ in sum_rows), default=0))
-        count_w = max(len(sum_headers[1]), max((len(value) for _, value in sum_rows), default=1))
-
-        label_w, count_w = _fit_table_widths([label_w, count_w])
-
-        def _sum_hline(left: str, mid: str, right: str) -> str:
-            return left + mid.join("─" * (width + 2) for width in (label_w, count_w)) + right
-
-        def _sum_row(label: str, value: str) -> str:
-            return _wrapped_table_row((label, value), (label_w, count_w))
-
-        print("\nSUMMARY:")
-        print(_sum_hline("╭", "┬", "╮"))
-        print(_sum_row(sum_headers[0], sum_headers[1]))
-        print(_sum_hline("├", "┼", "┤"))
-        for i, (action, value) in enumerate(sum_rows):
-            print(_sum_row(action, value))
-            if i < len(sum_rows) - 1:
-                print(_sum_hline("├", "┼", "┤"))
-        print(_sum_hline("╰", "┴", "╯"))
-
-    def _existing_label(action: str) -> str:
-        return "prune" if args.prune_old and action == "new-version" else "existing"
-
     print()
-    rows = []
+    plan_blocks = []
     for remote, pack_dir, action, existing_paths in plan:
         if action == "skip":
             continue
         new_name = expected_filename(remote, existing_paths)
         new_ext = Path(new_name).suffix.lower()
         shown_existing = [path for path in existing_paths if path.suffix.lower() == new_ext] if new_ext else list(existing_paths)
-        rows.append((f"[{action}]", remote.pack_title, new_name, str(pack_dir), shown_existing, action))
-    if rows:
-        headers = ("Status", "Pack", "New file", "Destination")
-        widths = [max(len(headers[i]), max(len(row[i]) for row in rows)) for i in range(4)]
-        for row in rows:
-            label = _existing_label(row[5])
-            for path in row[4]:
-                widths[2] = max(widths[2], len(f"({label}: {path.name})"))
-
-        widths = _fit_table_widths(widths)
-
-        def _hline(left: str, mid: str, right: str) -> str:
-            return left + mid.join("─" * (width + 2) for width in widths) + right
-
-        def _row(cells: tuple[str, ...]) -> str:
-            return _wrapped_table_row(cells, widths)
-
-        print(_hline("╭", "┬", "╮"))
-        print(_row(headers))
-        print(_hline("├", "┼", "┤"))
-        for i, (status_cell, pack_cell, new_name, dest_path, shown_existing, raw_action) in enumerate(rows):
-            print(_row((status_cell, pack_cell, new_name, dest_path)))
-            label = _existing_label(raw_action)
-            for path in shown_existing:
-                print(_row(("", "", f"({label}: {path.name})", "")))
-            if i < len(rows) - 1:
-                print(_hline("├", "┼", "┤"))
-        print(_hline("╰", "┴", "╯"))
+        label = "prune" if args.prune_old and action == "new-version" else "existing"
+        plan_blocks.append([
+            (f"[{action}]", remote.pack_title, new_name, str(pack_dir)),
+            *(("", "", f"({label}: {path.name})", "") for path in shown_existing),
+        ])
+    if plan_blocks:
+        _print_table(("Status", "Pack", "New file", "Destination"), plan_blocks)
 
     if args.prune_old:
-        extras = [p for p in prune_paths if p not in prune_new_version_paths]
+        extras = [path for path in prune_paths if path not in prune_new_version_paths]
         if extras:
-            extras_rows = []
+            extras_blocks = []
             for path in extras:
                 try:
                     size_str = _format_bytes(path.stat().st_size)
                 except OSError:
                     size_str = "?"
-                extras_rows.append((path.parent.name, path.name, size_str))
-            ph = ("Pack", "File", "Size")
-            ew0 = max(len(ph[0]), max(len(r[0]) for r in extras_rows))
-            ew1 = max(len(ph[1]), max(len(r[1]) for r in extras_rows))
-            ew2 = max(len(ph[2]), max(len(r[2]) for r in extras_rows))
-
-            ew0, ew1, ew2 = _fit_table_widths([ew0, ew1, ew2])
-
-            def _ex_hline(left: str, mid: str, right: str) -> str:
-                return left + mid.join("─" * (w + 2) for w in (ew0, ew1, ew2)) + right
-
-            def _ex_row(c0: str, c1: str, c2: str) -> str:
-                return _wrapped_table_row((c0, c1, c2), (ew0, ew1, ew2))
-
+                extras_blocks.append([(path.parent.name, path.name, size_str)])
             print("\nPRUNE LIST:")
-            print(_ex_hline("╭", "┬", "╮"))
-            print(_ex_row(*ph))
-            print(_ex_hline("├", "┼", "┤"))
-            for i, row in enumerate(extras_rows):
-                print(_ex_row(*row))
-                if i < len(extras_rows) - 1:
-                    print(_ex_hline("├", "┼", "┤"))
-            print(_ex_hline("╰", "┴", "╯"))
-    _print_summary()
+            _print_table(("Pack", "File", "Size"), extras_blocks)
+
+    summary_blocks = [[(action, f"{count} ({_format_bytes(sizes.get(action, 0))})")]
+                      for action, count in sorted(counts.items())]
+    if args.prune_old and prune_count:
+        summary_blocks.append([("prune", f"{prune_count} ({_format_bytes(prune_bytes)})")])
+    summary_blocks.append([("TOTAL TO DOWNLOAD:", f"{len(to_download)} ({_format_bytes(total_dl_bytes)})")])
+    print("\nSUMMARY:")
+    _print_table(("Action", "Count"), summary_blocks)
 
     if args.dry_run:
         if scan_failures:
